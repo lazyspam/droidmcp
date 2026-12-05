@@ -11,8 +11,8 @@ android {
         applicationId = "com.lazyexec.droidmcp"
         minSdk = 26
         targetSdk = 36
-        versionCode = 38
-        versionName = "1.1.0"
+        versionCode = 39
+        versionName = "1.1.1"
     }
 
     // proot ships as lib*.so: it must be extracted to nativeLibraryDir, the only place apps may execute files from.
