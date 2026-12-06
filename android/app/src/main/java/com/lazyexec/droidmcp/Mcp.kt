@@ -201,9 +201,9 @@ class Mcp(private val ctx: Context, private val tools: Tools) {
         const val TAG = "DroidMCP"
         /** What the AI is told on connect, based on what this phone can actually do right now. */
         fun instructions(ctx: android.content.Context): String {
-            val root = Shell.rootState ?: Shell.hasRoot()
+            val root = Shell.isRooted()
             val loop = "Typical loop: screenshot or ui_tree to see the screen, then tap/swipe/type_text/key to act, then look " +
-                "again. ui_tree gives exact tap coordinates. linux_exec runs commands in Alpine or Ubuntu inside the app " +
+                "again. ui_tree gives exact tap coordinates. linux_exec runs commands in Linux (Alpine, Ubuntu, Debian, Fedora or Kali) inside the app " +
                 "(no root needed), in a shared terminal the user can watch. shell and linux_exec keep their working directory " +
                 "between calls: set cwd once instead of starting every command with `cd …`."
             if (root) {

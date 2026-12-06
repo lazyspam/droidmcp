@@ -155,13 +155,14 @@ class Tools(private val ctx: Context) {
             text(sb.toString(), isError = r.exitCode != 0)
         },
         Tool("linux_exec",
-            "Run a command in a full Linux environment on the phone (no root needed). distro: \"alpine\" (tiny; apk add …) or " +
+            "Run a command in a full Linux environment on the phone (no root needed). distro: \"alpine\" (tiny; apk add …), " +
                 "\"ubuntu\" (26.04, glibc: use it for prebuilt Linux software like official Node/Bun builds, Python wheels, " +
-                "VS Code server; apt install -y …). Defaults to the user's chosen distro. Home is /root; phone storage is at /sdcard. " +
-                "A distro is downloaded automatically on first use (Alpine ~3 MB, Ubuntu ~30 MB).",
+                "VS Code server; apt install -y …), \"debian\" (stable; apt), \"fedora\" (newest packages; dnf install -y …) or " +
+                "\"kali\" (security tools; apt). Defaults to the user's chosen distro. Home is /root; phone storage is at /sdcard. " +
+                "A distro is downloaded automatically on first use (Alpine ~3 MB, Ubuntu/Debian ~30 MB, Kali ~55 MB, Fedora ~70 MB).",
             schema(
                 "command" to prop("string", "Shell command or script"),
-                "distro" to prop("string", "alpine or ubuntu (default: the user's default)"),
+                "distro" to prop("string", "alpine, ubuntu, debian, fedora or kali (default: the user's default)"),
                 "session" to prop("boolean", "Run in the shared, visible AI terminal (default true): state like cd/env/venv " +
                     "persists between calls and the user can watch, answer prompts or Ctrl+C. false = a fresh separate shell " +
                     "(use for parallel or background work)."),
@@ -223,9 +224,9 @@ class Tools(private val ctx: Context) {
             com.lazyexec.droidmcp.ui.AiTerminal.type(if (a.bool("ctrl_c", false)) "\u0003" else a.str("text").replace("\n", "\r"))
             text("Sent.")
         },
-        Tool("linux_setup", "Install, reinstall or list the Linux distros used by linux_exec (alpine, ubuntu).",
+        Tool("linux_setup", "Install, reinstall or list the Linux distros used by linux_exec (alpine, ubuntu, debian, fedora, kali).",
             schema(
-                "distro" to prop("string", "alpine or ubuntu (default: the user's default)"),
+                "distro" to prop("string", "alpine, ubuntu, debian, fedora or kali (default: the user's default)"),
                 "reinstall" to prop("boolean", "Wipe and reinstall, deleting installed packages and files in /root (default false)"),
                 "list" to prop("boolean", "Only list distros and whether they are installed"),
             )) { a ->
@@ -251,6 +252,87 @@ class Tools(private val ctx: Context) {
                 "Often better than a screenshot for finding what to tap.",
             schema("all" to prop("boolean", "Include layout containers with no text/id (default false)"))) { a ->
             text(uiTree(a.bool("all", false)))
+        },
+        Tool("tap_element",
+            "Tap an on-screen element by what it says, no coordinates needed. Matches visible text or content description " +
+                "(case-insensitive substring), or a resource id with `id:name`. Taps the element's clickable row/button.",
+            schema(
+                "text" to prop("string", "Text or description to find, or id:resource_id"),
+                "exact" to prop("boolean", "Whole text must match, not a substring (default false)"),
+                "index" to prop("integer", "Which match to tap when several match, 0 = first (default 0)"),
+                "long_press" to prop("boolean", "Long-press instead of tap (default false)"),
+                required = listOf("text"))) { a ->
+            val q = ScreenFind.Query(a.str("text"), a.bool("exact", false))
+            val found = findOnScreen(q)
+            if (found.isEmpty()) throw ToolError("Nothing on screen matches $q. Use ui_tree to see what is there, " +
+                "scroll_to_element if it is further down a list, or wait_for_element if the screen is still loading.")
+            val i = a.int("index", 0, 0..1000)
+            val e = found.getOrNull(i) ?: throw InvalidParams("Only ${found.size} element(s) match $q; index $i is out of range.")
+            tapAt(e.tapX, e.tapY, a.bool("long_press", false))
+            text("${if (a.bool("long_press", false)) "Long-pressed" else "Tapped"} ${e.label()} at (${e.tapX},${e.tapY})." +
+                if (found.size > 1) "\n${found.size} elements matched:\n${describeMatches(found)}" else "")
+        },
+        Tool("wait_for_element",
+            "Wait until an element appears on screen (or disappears, with gone=true), e.g. after opening an app or pressing " +
+                "a button that loads. Same matching as tap_element. Returns when the condition holds or the timeout passes.",
+            schema(
+                "text" to prop("string", "Text or description to wait for, or id:resource_id"),
+                "exact" to prop("boolean", "Whole text must match (default false)"),
+                "gone" to prop("boolean", "Wait for it to disappear instead (default false)"),
+                "timeout_sec" to prop("integer", "Give up after this many seconds (default 10, max 60)"),
+                required = listOf("text"))) { a ->
+            val q = ScreenFind.Query(a.str("text"), a.bool("exact", false))
+            val gone = a.bool("gone", false)
+            val secs = a.int("timeout_sec", 10, 1..60)
+            val start = System.currentTimeMillis()
+            val (ok, found) = waitFor(q, gone, secs * 1000L)
+            val took = "%.1f".format((System.currentTimeMillis() - start) / 1000.0)
+            when {
+                ok && gone -> text("$q is gone (after ${took}s).")
+                ok -> text("$q appeared after ${took}s:\n${describeMatches(found)}")
+                gone -> text("$q is still on screen after ${secs}s.")
+                else -> text("$q did not appear within ${secs}s. Use ui_tree or screenshot to see what is on screen.")
+            }
+        },
+        Tool("scroll_to_element",
+            "Scroll the main list on screen until an element appears, then optionally tap it. Stops at the end of the list. " +
+                "Same matching as tap_element.",
+            schema(
+                "text" to prop("string", "Text or description to find, or id:resource_id"),
+                "exact" to prop("boolean", "Whole text must match (default false)"),
+                "direction" to prop("string", "down (default) or up"),
+                "max_scrolls" to prop("integer", "Give up after this many scrolls (default 10, max 40)"),
+                "tap" to prop("boolean", "Tap it once found (default false)"),
+                required = listOf("text"))) { a ->
+            val q = ScreenFind.Query(a.str("text"), a.bool("exact", false))
+            val down = when (a.str("direction", "down").lowercase()) {
+                "down" -> true; "up" -> false
+                else -> throw InvalidParams("direction must be 'down' or 'up'.")
+            }
+            val max = a.int("max_scrolls", 10, 0..40)
+            var scrolls = 0
+            var lastSig: Int? = null
+            while (true) {
+                val all = screenElements()
+                val found = all.filter(q::matches).sortedWith(compareBy({ !it.clickable }, { it.bounds.top }))
+                if (found.isNotEmpty()) {
+                    val e = found.first()
+                    if (a.bool("tap", false)) {
+                        tapAt(e.tapX, e.tapY, false)
+                        return@Tool text("Found and tapped ${e.label()} at (${e.tapX},${e.tapY}) after $scrolls scroll(s).")
+                    }
+                    return@Tool text("Found after $scrolls scroll(s):\n${describeMatches(found)}")
+                }
+                val sig = ScreenFind.signature(all)
+                if (sig == lastSig) return@Tool text("Reached the ${if (down) "end" else "top"} of the list after $scrolls scroll(s); " +
+                    "$q is not in it.")
+                if (scrolls >= max) return@Tool text("$q not found after $scrolls scroll(s).")
+                lastSig = sig
+                scrollStep(ScreenFind.mainScrollable(all)?.bounds, down)
+                scrolls++
+                Thread.sleep(450) // let the list settle
+            }
+            @Suppress("UNREACHABLE_CODE") text("")
         },
         Tool("tap", "Tap at screen coordinates.", schema(
             "x" to prop("integer", "X in screen pixels"), "y" to prop("integer", "Y in screen pixels"),
@@ -327,8 +409,16 @@ class Tools(private val ctx: Context) {
         },
         Tool("notifications", "Read current notifications (package, title, text).", schema()) {
             if (root()) notifications()
-            else text((NotifListener.instance ?: throw ToolError(
-                "Reading notifications needs root or notification access. On the phone: DroidMCP → Notification access → allow it."
+            else text((NotifListener.instance ?: run {
+                // Access may be on but the listener unbound (after a reboot/update): ask Android to bind it, wait briefly.
+                Permissions.rebindNotificationListener(ctx)
+                var l: NotifListener? = null
+                for (i in 0 until 20) { l = NotifListener.instance; if (l != null) break; Thread.sleep(150) }
+                l
+            } ?: throw ToolError(
+                if (NotifListener.enabled(ctx)) "Notification access is on but Android hasn't connected DroidMCP's listener yet. " +
+                    "Ask the user to turn notification access for DroidMCP off and on again."
+                else "Reading notifications needs root or notification access. On the phone: DroidMCP → Notification access → allow it."
             )).read())
         },
         Tool("sms_list", "Read SMS messages.", schema(
@@ -509,7 +599,13 @@ class Tools(private val ctx: Context) {
         return uiTreeRoot(all)
     }
 
-    private fun uiTreeRoot(all: Boolean): String = synchronized(uiLock) {
+    private fun uiTreeRoot(all: Boolean): String {
+        val xml = dumpXml()
+        return parseTree(xml, all)
+    }
+
+    /** A uiautomator XML dump of the screen, as root (retried: it fails while the screen animates). */
+    private fun dumpXml(): String = synchronized(uiLock) {
         val path = "/data/local/tmp/droidmcp_ui.xml"
         var xml = ""
         var lastErr = ""
@@ -524,6 +620,11 @@ class Tools(private val ctx: Context) {
             throw ToolError("uiautomator dump failed${if (lastErr.isNotBlank()) " ($lastErr)" else ""}. " +
                 "The screen may be animating, playing video, or protected (lock screen, banking apps). Use screenshot instead.")
         }
+        xml
+    }
+
+    /** Lists the elements in a uiautomator dump: the ui_tree format. */
+    private fun parseTree(xml: String, all: Boolean): String {
         val sb = StringBuilder()
         try {
             val p = Xml.newPullParser().apply { setInput(StringReader(xml)) }
@@ -557,7 +658,54 @@ class Tools(private val ctx: Context) {
             if (sb.isEmpty()) throw ToolError("Could not parse the UI dump (${e.message}). Use screenshot instead.")
             sb.append("[UI dump was cut off: ${e.message}]\n")
         }
-        sb.toString().ifEmpty { "No elements found (the screen may be blank or a game/video surface). Use screenshot." }
+        return sb.toString().ifEmpty { "No elements found (the screen may be blank or a game/video surface). Use screenshot." }
+    }
+
+    // --- finding things on screen by their text ---
+
+    /** Elements matching [q]: from accessibility when connected, otherwise a root uiautomator dump. */
+    private fun findOnScreen(q: ScreenFind.Query): List<ScreenFind.Element> {
+        if (DroidAccessibility.instance == null && !root()) DroidAccessibility.require("Finding elements on screen")
+        return ScreenFind.find(q) { dumpXml() }
+    }
+
+    private fun screenElements(): List<ScreenFind.Element> {
+        if (DroidAccessibility.instance == null && !root()) DroidAccessibility.require("Reading the screen")
+        return ScreenFind.elements { dumpXml() }
+    }
+
+    private fun tapAt(x: Int, y: Int, long: Boolean) {
+        val ms = if (long) 800 else 60
+        if (root()) {
+            input(if (long) "input swipe $x $y $x $y $ms" else "input tap $x $y", "")
+        } else {
+            gesture(if (long) "Long-pressing" else "Tapping", ms.toLong(), x to y)
+        }
+    }
+
+    /** One scroll step inside [area] (or the middle of the screen). Returns false if it can't swipe at all. */
+    private fun scrollStep(area: android.graphics.Rect?, down: Boolean) {
+        val (sw, sh) = screen() ?: (1080 to 2000)
+        val r = area ?: android.graphics.Rect(0, sh / 5, sw, sh * 4 / 5)
+        val x = r.centerX()
+        // Swipe across 60% of the area, away from its edges (edges can start system gestures).
+        val top = r.top + r.height() / 5; val bottom = r.bottom - r.height() / 5
+        val (y1, y2) = if (down) bottom to top else top to bottom
+        if (root()) input("input swipe $x $y1 $x $y2 350", "") else gesture("Scrolling", 350, x to y1, x to y2)
+    }
+
+    private fun describeMatches(list: List<ScreenFind.Element>, max: Int = 5): String =
+        list.take(max).joinToString("\n") { "  ${it.label()} @(${it.tapX},${it.tapY})" } +
+            if (list.size > max) "\n  … and ${list.size - max} more" else ""
+
+    private fun waitFor(q: ScreenFind.Query, gone: Boolean, timeoutMs: Long): Pair<Boolean, List<ScreenFind.Element>> {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (true) {
+            val found = runCatching { findOnScreen(q) }.getOrElse { if (it is ToolError && DroidAccessibility.instance == null && !root()) throw it; emptyList() }
+            if (found.isEmpty() == gone) return true to found
+            if (System.currentTimeMillis() >= deadline) return false to found
+            Thread.sleep(400)
+        }
     }
 
     private fun typeText(text: String): JSONObject {
@@ -766,8 +914,8 @@ class Tools(private val ctx: Context) {
 
     // --- no-root helpers ---
 
-    /** Root if available (checked once, then cached by Shell). */
-    private fun root(): Boolean = Shell.rootState ?: Shell.hasRoot()
+    /** Root if available (cached by Shell for a minute, then checked again, so losing root is noticed). */
+    private fun root(): Boolean = Shell.isRooted()
 
     private fun gesture(what: String, durationMs: Long, vararg pts: Pair<Int, Int>) {
         val svc = DroidAccessibility.require(what)

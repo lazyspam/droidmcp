@@ -20,9 +20,34 @@ import java.util.zip.GZIPInputStream
  * proot's loader then runs the Alpine binaries from the data directory on its behalf.
  */
 /** Linux distributions DroidMCP can download and run. */
-enum class Distro(val id: String, val label: String, val sizeHint: String, val blurb: String) {
-    ALPINE("alpine", "Alpine Linux", "3 MB", "Tiny and fast · apk"),
-    UBUNTU("ubuntu", "Ubuntu 26.04", "30 MB", "Runs most prebuilt Linux software · apt");
+enum class Distro(
+    val id: String, val label: String, val sizeHint: String, val blurb: String,
+    /** One sentence for the download screen. */
+    val about: String,
+    /** How to install packages, e.g. `apk add <package>`. */
+    val install: String,
+    @androidx.annotation.DrawableRes val icon: Int,
+    /** Official Docker Hub image ("repo:tag") the rootfs comes from, or null for a distro with its own download. */
+    internal val image: String? = null,
+) {
+    ALPINE("alpine", "Alpine Linux", "3 MB", "Tiny and fast · apk",
+        "A tiny, fast Linux with apk: git, python, node and thousands more packages.",
+        "apk add", R.drawable.ic_session_alpine),
+    UBUNTU("ubuntu", "Ubuntu 26.04", "30 MB", "Runs most prebuilt Linux software · apt",
+        "Full Ubuntu with apt. Runs prebuilt Linux software that Alpine can't (official Node, Bun, Python wheels, VS Code server).",
+        "apt install", R.drawable.ic_session_ubuntu),
+    DEBIAN("debian", "Debian", "30 MB", "Stable and conservative · apt",
+        "Debian stable with apt: the base of Ubuntu, with fewer extras and very stable packages.",
+        "apt install", R.drawable.ic_session_debian, image = "library/debian:stable-slim"),
+    FEDORA("fedora", "Fedora", "70 MB", "Newest packages · dnf",
+        "Fedora with dnf: recent compilers, languages and libraries soon after they are released.",
+        "dnf install", R.drawable.ic_session_fedora, image = "library/fedora:latest"),
+    KALI("kali", "Kali Linux", "55 MB", "Security and pentest tools · apt",
+        "Kali rolling with apt. Starts minimal: add tools with apt install nmap, sqlmap, or kali-linux-headless for the full set.",
+        "apt install", R.drawable.ic_session_kali, image = "kalilinux/kali-rolling:latest");
+
+    /** apt-based: needs the apt-under-proot fixes. */
+    internal val apt: Boolean get() = install.startsWith("apt")
 
     companion object {
         fun of(id: String?): Distro? = entries.firstOrNull { it.id.equals(id?.trim(), ignoreCase = true) }
@@ -59,16 +84,24 @@ class LinuxEnv(private val ctx: Context, val distro: Distro = Distro.ALPINE) {
             val a = when (distro) {
                 Distro.ALPINE -> when (abi) { "arm64-v8a" -> "aarch64"; "x86_64" -> "x86_64"; "armeabi-v7a" -> "armv7"; else -> null }
                 Distro.UBUNTU -> when (abi) { "arm64-v8a" -> "arm64"; "x86_64" -> "amd64"; "armeabi-v7a" -> "armhf"; else -> null }
+                // Docker platform names; 32-bit ARM is "arm" + variant "v7".
+                else -> when (abi) { "arm64-v8a" -> "arm64"; "x86_64" -> "amd64"; "armeabi-v7a" -> "arm/v7"; else -> null }
             }
             if (a != null) return a
         }
         throw ToolError("Unsupported CPU (${Build.SUPPORTED_ABIS.joinToString()}) for ${distro.label}.")
     }
 
-    /** Where to download from: (url, sha256 or null, version). */
-    private fun locate(http: OkHttpClient, arch: String, progress: (String) -> Unit): Triple<String, String?, String> {
+    /** One file to download and unpack: a gzip'd tarball, its SHA-256 if known, and request headers. */
+    private class Part(val url: String, val sha256: String?, val headers: Map<String, String> = emptyMap(), val name: String = url.substringAfterLast('/'))
+
+    /** What to download: the parts, unpacked in order (container image layers), and the version to record. */
+    private class Plan(val parts: List<Part>, val version: String)
+
+    private fun locate(http: OkHttpClient, arch: String, progress: (String) -> Unit): Plan {
         progress("Finding the latest ${distro.label} release for $arch…")
-        return when (distro) {
+        distro.image?.let { return dockerLocate(http, it, arch) }
+        val (url, sha, version) = when (distro) {
             Distro.ALPINE -> {
                 val mirror = "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/$arch"
                 val yaml = get(http, "$mirror/latest-releases.yaml").use { it.bufferedReader().readText() }
@@ -88,8 +121,53 @@ class LinuxEnv(private val ctx: Context, val distro: Distro = Distro.ALPINE) {
                     ?: throw ToolError("No Ubuntu Base image for $arch in Ubuntu's release list.")
                 Triple("$dir/${best.groupValues[2]}", best.groupValues[1], best.groupValues[3])
             }
+            else -> throw IllegalStateException("${distro.id} has no download source")
         }
+        return Plan(listOf(Part(url, sha)), version)
     }
+
+    /**
+     * An official image from Docker Hub, pulled anonymously the way `docker pull` does: a token, the multi-arch index,
+     * this CPU's manifest, then its layers. Each layer is addressed by its SHA-256, which is checked after download.
+     */
+    private fun dockerLocate(http: OkHttpClient, image: String, arch: String): Plan {
+        val repo = image.substringBefore(':')
+        val tag = image.substringAfter(':', "latest")
+        val (cpu, variant) = arch.split('/').let { it[0] to it.getOrNull(1) }
+        val token = try {
+            org.json.JSONObject(text(http, "https://auth.docker.io/token?service=registry.docker.io&scope=repository:$repo:pull"))
+                .getString("token")
+        } catch (e: org.json.JSONException) {
+            throw ToolError("Docker Hub sent an unexpected login reply: ${e.message}")
+        }
+        val auth = mapOf("Authorization" to "Bearer $token")
+        val reg = "https://registry-1.docker.io/v2/$repo"
+        val index = org.json.JSONObject(text(http, "$reg/manifests/$tag", auth + ("Accept" to INDEX_TYPES)))
+        val manifest = if (index.has("manifests")) {
+            val list = index.getJSONArray("manifests")
+            val pick = (0 until list.length()).map { list.getJSONObject(it) }.firstOrNull { m ->
+                val p = m.optJSONObject("platform") ?: return@firstOrNull false
+                p.optString("os") == "linux" && p.optString("architecture") == cpu &&
+                    (variant == null || p.optString("variant") == variant)
+            } ?: throw ToolError("${distro.label} has no image for this phone's CPU ($arch).")
+            org.json.JSONObject(text(http, "$reg/manifests/${pick.getString("digest")}", auth + ("Accept" to MANIFEST_TYPES)))
+        } else index
+        val layers = manifest.getJSONArray("layers")
+        val parts = (0 until layers.length()).map { i ->
+            val l = layers.getJSONObject(i)
+            val type = l.optString("mediaType")
+            if (!type.endsWith("gzip")) throw ToolError("${distro.label}'s image uses a layer format DroidMCP can't unpack yet ($type).")
+            val digest = l.getString("digest")
+            if (!digest.startsWith("sha256:")) throw ToolError("Unexpected layer digest in ${distro.label}'s image: $digest")
+            Part("$reg/blobs/$digest", digest.removePrefix("sha256:"), auth, "${distro.id} layer ${i + 1}/${layers.length()}")
+        }
+        if (parts.isEmpty()) throw ToolError("${distro.label}'s image has no layers.")
+        val short = manifest.optJSONObject("config")?.optString("digest")?.removePrefix("sha256:")?.take(12).orEmpty()
+        return Plan(parts, if (short.isEmpty()) tag else "$tag ($short)")
+    }
+
+    private fun text(http: OkHttpClient, url: String, headers: Map<String, String> = emptyMap()): String =
+        get(http, url, headers).use { it.bufferedReader().readText() }
 
     /**
      * Downloads and unpacks the distro. Safe to call again; does nothing if already installed unless [force].
@@ -104,42 +182,50 @@ class LinuxEnv(private val ctx: Context, val distro: Distro = Distro.ALPINE) {
 
         val arch = arch()
         val http = OkHttpClient.Builder().connectTimeout(20, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS).build()
-        val (url, sha, version) = locate(http, arch, progress)
-        val file = url.substringAfterLast('/')
-
-        progress("Downloading $file…")
+        val plan = locate(http, arch, progress)
         base.mkdirs()
-        val archive = File(base, "rootfs.tar.gz.part")
-        val digest = MessageDigest.getInstance("SHA-256")
-        get(http, url).use { input ->
-            archive.outputStream().use { out ->
-                val buf = ByteArray(64 * 1024)
-                while (true) {
-                    val n = input.read(buf)
-                    if (n < 0) break
-                    digest.update(buf, 0, n)
-                    out.write(buf, 0, n)
+        val archives = ArrayList<File>()
+        try {
+            for ((i, part) in plan.parts.withIndex()) {
+                progress("Downloading ${part.name}…")
+                val archive = File(base, "rootfs-$i.tar.gz.part")
+                val digest = MessageDigest.getInstance("SHA-256")
+                get(http, part.url, part.headers).use { input ->
+                    archive.outputStream().use { out ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            digest.update(buf, 0, n)
+                            out.write(buf, 0, n)
+                        }
+                    }
+                }
+                archives += archive
+                val got = digest.digest().joinToString("") { "%02x".format(it) }
+                if (part.sha256 != null && got != part.sha256) {
+                    throw ToolError("Download corrupted: SHA-256 mismatch for ${part.name}. Try again.")
                 }
             }
-        }
-        val got = digest.digest().joinToString("") { "%02x".format(it) }
-        if (sha != null && got != sha) {
-            archive.delete()
-            throw ToolError("Download corrupted: SHA-256 mismatch for $file. Try again.")
-        }
 
-        progress("Unpacking…")
-        ready.delete()
-        if (rootfs.exists()) rootfs.deleteRecursively()
-        rootfs.mkdirs()
-        try {
-            archive.inputStream().use { Tar.extract(GZIPInputStream(BufferedInputStream(it)), rootfs) }
-        } catch (e: Exception) {
-            rootfs.deleteRecursively()
-            throw ToolError("Unpacking ${distro.label} failed: ${e.message}")
+            progress("Unpacking…")
+            ready.delete()
+            if (rootfs.exists()) rootfs.deleteRecursively()
+            rootfs.mkdirs()
+            try {
+                for (archive in archives) {
+                    archive.inputStream().use { Tar.extract(GZIPInputStream(BufferedInputStream(it)), rootfs) }
+                    // Container layers mark deleted files with ".wh.<name>"; apply them before the next layer.
+                    if (archives.size > 1) applyWhiteouts(rootfs)
+                }
+            } catch (e: Exception) {
+                rootfs.deleteRecursively()
+                throw ToolError("Unpacking ${distro.label} failed: ${e.message}")
+            }
         } finally {
-            archive.delete()
+            archives.forEach { it.delete() }
         }
+        val version = plan.version
 
         configure()
 
@@ -149,7 +235,11 @@ class LinuxEnv(private val ctx: Context, val distro: Distro = Distro.ALPINE) {
             throw ToolError("${distro.label} unpacked but won't run under proot (exit ${check.exitCode}): ${check.stderr.take(1500)}")
         }
         ready.writeText(version)
-        val hint = if (distro == Distro.UBUNTU) "`apt update && apt install -y python3 git`" else "`apk add python3 git`"
+        val hint = when {
+            distro.apt -> "`apt update && apt install -y python3 git`"
+            distro == Distro.FEDORA -> "`dnf install -y python3 git`"
+            else -> "`apk add python3 git`"
+        }
         return "Installed ${check.out.trim()} ($arch). Install packages with $hint."
     }
 
@@ -157,7 +247,7 @@ class LinuxEnv(private val ctx: Context, val distro: Distro = Distro.ALPINE) {
     private fun configure() {
         // Android has no /etc/resolv.conf: give the distro its own DNS. (resolv.conf may be a dangling symlink.)
         File(rootfs, "etc/resolv.conf").let { it.delete(); it.writeText("nameserver 1.1.1.1\nnameserver 8.8.8.8\n") }
-        File(rootfs, "etc/hosts").writeText("127.0.0.1 localhost\n::1 localhost ip6-localhost ip6-loopback\n")
+        File(rootfs, "etc/hosts").writeText("127.0.0.1 localhost\n127.0.1.1 droidmcp\n::1 localhost ip6-localhost ip6-loopback\n")
         File(rootfs, "root").mkdirs()
         File(rootfs, "tmp").mkdirs()
         tmp.mkdirs()
@@ -167,11 +257,19 @@ class LinuxEnv(private val ctx: Context, val distro: Distro = Distro.ALPINE) {
                 g.appendText("aid_inet:x:3003:root\naid_net_raw:x:3004:root\naid_sdcard_rw:x:1015:root\naid_everybody:x:9997:root\n")
             }
         }
-        if (distro == Distro.UBUNTU) {
+        File(rootfs, "etc/hostname").writeText("droidmcp\n")
+        if (distro.apt) {
             // apt drops to the _apt user for downloads; that can't work under proot's fake root.
             File(rootfs, "etc/apt/apt.conf.d").mkdirs()
             File(rootfs, "etc/apt/apt.conf.d/99droidmcp").writeText(
                 "APT::Sandbox::User \"root\";\nAcquire::Retries \"3\";\nDpkg::Use-Pty \"0\";\n")
+        }
+        if (distro == Distro.FEDORA) {
+            // dnf's progress bars garble a non-tty pipe, and weak deps double the download size on a phone.
+            File(rootfs, "etc/dnf").mkdirs()
+            val conf = File(rootfs, "etc/dnf/dnf.conf")
+            val cur = if (conf.isFile) conf.readText() else "[main]\n"
+            if (!cur.contains("install_weak_deps")) conf.writeText(cur.trimEnd() + "\ninstall_weak_deps=False\n")
         }
     }
 
@@ -184,10 +282,14 @@ class LinuxEnv(private val ctx: Context, val distro: Distro = Distro.ALPINE) {
     /** The proot command line and environment that run [command] inside Alpine. */
     fun invocation(command: String, workdir: String = "/root"): Pair<List<String>, Map<String, String>> {
         tmp.mkdirs()
+        val fixes = prepareRuntime()
         val argv = mutableListOf(
             File(nativeDir, "libproot.so").path,
             "--kill-on-exit",
             "--link2symlink",
+            // System V shared memory/semaphores (PostgreSQL, some Python libs) and memfd/shm_open on Android's kernel.
+            "--sysvipc",
+            "--ashmem-memfd",
             "-0",
             "-r", rootfs.path,
             "-b", "/dev", "-b", "/proc", "-b", "/sys",
@@ -197,12 +299,14 @@ class LinuxEnv(private val ctx: Context, val distro: Distro = Distro.ALPINE) {
         )
         // Share phone storage when the app can see it.
         for (p in listOf("/sdcard", "/storage")) if (File(p).exists()) argv += listOf("-b", p)
+        argv += fixes
         argv += listOf(
             "-w", workdir,
             "/usr/bin/env", "-i",
             "HOME=/root", "USER=root", "LANG=C.UTF-8", "TERM=xterm-256color",
             "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
             "TMPDIR=/tmp",
+            "TZ=${java.util.TimeZone.getDefault().id}",
             "/bin/sh", "-lc", command,
         )
         val env = mutableMapOf(
@@ -214,9 +318,82 @@ class LinuxEnv(private val ctx: Context, val distro: Distro = Distro.ALPINE) {
         return argv to env
     }
 
-    private fun get(http: OkHttpClient, url: String): InputStream {
+    /**
+     * Small fixes applied before every start, also to distros installed by older versions. Returns extra proot binds.
+     * - DNS: the phone's current DNS servers (networks that block public DNS still work), public ones as fallback.
+     * - /etc/mtab, the time zone, and a /dev/shm that programs can actually write to.
+     * - /proc files Android hides from apps (stat, loadavg, uptime, version, vmstat): without them top, ps, free,
+     *   uptime and many build tools fail. Each is replaced by a plausible stand-in only when the real one is unreadable.
+     */
+    private fun prepareRuntime(): List<String> {
+        val binds = ArrayList<String>()
+        runCatching {
+            val dns = phoneDns().map { "nameserver $it" } + listOf("nameserver 1.1.1.1", "nameserver 8.8.8.8")
+            val f = File(rootfs, "etc/resolv.conf")
+            val want = dns.distinct().take(3).joinToString("\n", postfix = "\n")
+            if (java.nio.file.Files.isSymbolicLink(f.toPath()) || !f.isFile || f.readText() != want) { f.delete(); f.writeText(want) }
+        }
+        runCatching {
+            val mtab = File(rootfs, "etc/mtab")
+            if (!mtab.exists() && !java.nio.file.Files.isSymbolicLink(mtab.toPath())) Os.symlink("/proc/self/mounts", mtab.path)
+        }
+        runCatching {
+            val tz = java.util.TimeZone.getDefault().id
+            val zone = File(rootfs, "usr/share/zoneinfo/$tz")
+            val lt = File(rootfs, "etc/localtime")
+            if (zone.isFile && (!java.nio.file.Files.isSymbolicLink(lt.toPath()) || Os.readlink(lt.path) != "/usr/share/zoneinfo/$tz")) {
+                lt.delete(); Os.symlink("/usr/share/zoneinfo/$tz", lt.path)
+            }
+            File(rootfs, "etc/timezone").writeText("$tz\n")
+        }
+        val shm = File(tmp, "shm").apply { mkdirs() }
+        binds += listOf("-b", "${shm.path}:/dev/shm")
+
+        val fake = File(base, "proc").apply { mkdirs() }
+        for ((name, content) in fakeProc()) {
+            if (readable("/proc/$name")) continue
+            val f = File(fake, name)
+            runCatching { f.writeText(content) }.onSuccess { binds += listOf("-b", "${f.path}:/proc/$name") }
+        }
+        return binds
+    }
+
+    private fun phoneDns(): List<String> = runCatching {
+        val cm = ctx.getSystemService(android.net.ConnectivityManager::class.java)
+        cm.getLinkProperties(cm.activeNetwork)?.dnsServers.orEmpty()
+            .mapNotNull { it.hostAddress?.substringBefore('%') }
+            // Link-local IPv6 resolvers need an interface scope that resolv.conf in the guest can't express.
+            .filterNot { it.startsWith("fe80") }
+    }.getOrDefault(emptyList())
+
+    /** Actually opening it: Android's SELinux denies reads that File.canRead() reports as allowed. */
+    private fun readable(path: String): Boolean = runCatching { java.io.FileInputStream(path).use { it.read() }; true }.getOrDefault(false)
+
+    private fun fakeProc(): Map<String, String> {
+        val cpus = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
+        val up = android.os.SystemClock.elapsedRealtime() / 1000.0
+        // jiffies (USER_HZ = 100) since boot, split as mostly idle so tools show a calm machine instead of garbage.
+        val j = (up * 100).toLong()
+        val cpuLine = { label: String, n: Int -> "$label ${j * n / 20} 0 ${j * n / 40} ${j * n * 37 / 40} ${j * n / 200} 0 ${j * n / 400} 0 0 0" }
+        val stat = buildString {
+            append(cpuLine("cpu ", cpus)).append('\n')
+            for (i in 0 until cpus) append(cpuLine("cpu$i", 1)).append('\n')
+            append("intr 0\nctxt 0\nbtime ${System.currentTimeMillis() / 1000 - up.toLong()}\n")
+            append("processes 1\nprocs_running 1\nprocs_blocked 0\nsoftirq 0 0 0 0 0 0 0 0 0 0 0\n")
+        }
+        return mapOf(
+            "stat" to stat,
+            "loadavg" to "0.40 0.30 0.20 1/200 1000\n",
+            "uptime" to "%.2f %.2f\n".format(java.util.Locale.US, up, up * cpus * 0.9),
+            "version" to "Linux version ${System.getProperty("os.version") ?: "5.10.0"} (droidmcp@android) #1 SMP PREEMPT\n",
+            "vmstat" to "nr_free_pages 100000\nnr_inactive_anon 50000\nnr_active_anon 50000\npgpgin 0\npgpgout 0\npswpin 0\npswpout 0\n",
+        )
+    }
+
+    private fun get(http: OkHttpClient, url: String, headers: Map<String, String> = emptyMap()): InputStream {
         val resp = try {
-            http.newCall(Request.Builder().url(url).build()).execute()
+            // OkHttp drops the Authorization header when a redirect leaves the host (Docker Hub blobs go to a CDN).
+            http.newCall(Request.Builder().url(url).apply { headers.forEach { (k, v) -> header(k, v) } }.build()).execute()
         } catch (e: java.net.UnknownHostException) {
             throw ToolError("No internet: can't resolve ${e.message}.")
         } catch (e: java.io.IOException) {
@@ -229,9 +406,22 @@ class LinuxEnv(private val ctx: Context, val distro: Distro = Distro.ALPINE) {
         return resp.body!!.byteStream()
     }
 
+    /** Applies container-layer deletions: ".wh.name" removes "name"; ".wh..wh..opq" markers are just dropped. */
+    private fun applyWhiteouts(dir: File) {
+        val marks = dir.walkTopDown().onEnter { !java.nio.file.Files.isSymbolicLink(it.toPath()) }
+            .filter { it.name.startsWith(".wh.") }.toList()
+        for (m in marks) {
+            if (m.name != ".wh..wh..opq") File(m.parentFile, m.name.removePrefix(".wh.")).deleteRecursively()
+            m.delete()
+        }
+    }
+
     private companion object {
         /** Per distro, shared by every instance: setup and uninstall of the same distro never overlap. */
         val locks: Map<Distro, Any> = Distro.entries.associateWith { Any() }
+        const val INDEX_TYPES = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, " +
+            "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
+        const val MANIFEST_TYPES = "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
     }
 }
 

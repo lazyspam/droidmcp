@@ -280,10 +280,9 @@ private fun RenameDialog(tab: TermTab, onDone: () -> Unit) {
 @Composable
 fun SessionIcon(kind: TermKind, dimmed: Boolean = false, size: Int = 24) {
     val res = when (kind) {
-        TermKind.ALPINE -> com.lazyexec.droidmcp.R.drawable.ic_session_alpine
-        TermKind.UBUNTU -> com.lazyexec.droidmcp.R.drawable.ic_session_ubuntu
         TermKind.ANDROID -> com.lazyexec.droidmcp.R.drawable.ic_session_android
         TermKind.TERMUX -> com.lazyexec.droidmcp.R.drawable.ic_session_termux
+        else -> kind.distro!!.icon
     }
     androidx.compose.foundation.Image(androidx.compose.ui.res.painterResource(res), kind.label,
         Modifier.size(size.dp).then(if (dimmed) Modifier.alpha(0.4f) else Modifier))
@@ -423,10 +422,7 @@ private fun SetupLinux(distro: com.lazyexec.droidmcp.Distro, canCancel: Boolean,
         Text(distro.label, color = Color.White, style = MaterialTheme.typography.headlineSmall)
         Spacer(Modifier.height(8.dp))
         Text(
-            when (distro) {
-                com.lazyexec.droidmcp.Distro.ALPINE -> "A tiny, fast Linux with apk: git, python, node and thousands more packages."
-                com.lazyexec.droidmcp.Distro.UBUNTU -> "Full Ubuntu with apt. Runs prebuilt Linux software that Alpine can't (official Node, Bun, Python wheels, VS Code server)."
-            } + " No root or Termux needed.",
+            distro.about + " No root or Termux needed.",
             color = Color(0xFFAEAEB2), style = MaterialTheme.typography.bodyMedium,
             textAlign = androidx.compose.ui.text.style.TextAlign.Center,
         )

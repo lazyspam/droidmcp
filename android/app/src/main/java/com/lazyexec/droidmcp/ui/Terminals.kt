@@ -18,6 +18,8 @@ import java.io.File
 
 enum class TermKind(val label: String, val distro: com.lazyexec.droidmcp.Distro? = null) {
     ALPINE("Alpine", com.lazyexec.droidmcp.Distro.ALPINE), UBUNTU("Ubuntu", com.lazyexec.droidmcp.Distro.UBUNTU),
+    DEBIAN("Debian", com.lazyexec.droidmcp.Distro.DEBIAN), FEDORA("Fedora", com.lazyexec.droidmcp.Distro.FEDORA),
+    KALI("Kali", com.lazyexec.droidmcp.Distro.KALI),
     ANDROID("Android"), TERMUX("Termux");
 
     companion object { fun of(d: com.lazyexec.droidmcp.Distro) = entries.first { it.distro == d } }
@@ -100,9 +102,9 @@ object Terminals {
     fun open(ctx: Context, kind: TermKind, ai: Boolean = false, makeCurrent: Boolean = true): TermTab {
         val id = nextId++
         val session = when (kind) {
-            TermKind.ALPINE, TermKind.UBUNTU -> linuxSession(ctx, kind.distro!!)
             TermKind.ANDROID -> androidSession(ctx)
             TermKind.TERMUX -> termuxSession(ctx)
+            else -> linuxSession(ctx, kind.distro!!)
         }
         val tab = TermTab(id, kind, session, ai)
         tabs.add(tab)
@@ -139,7 +141,7 @@ object Terminals {
     private const val CLEAR_FN = "clear() { command clear \"\$@\"; printf '\\033[3J'; }\n"
 
     private fun welcome(d: com.lazyexec.droidmcp.Distro): String {
-        val pm = if (d == com.lazyexec.droidmcp.Distro.UBUNTU) "apt install <package>" else "apk add <package>"
+        val pm = "${d.install} <package>"
         return "printf '\\033[32m> Welcome to DroidMCP Terminal\\033[0m\\n" +
             "\\033[90m${d.label} · $pm installs anything · your files are in /sdcard\\033[0m\\n\\n'"
     }

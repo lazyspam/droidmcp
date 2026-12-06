@@ -483,10 +483,7 @@ object Island {
     /** Icon drawn before a tool call's description, or null: linux_exec shows the distro it runs in. */
     @androidx.annotation.DrawableRes
     fun icon(ctx: Context, tool: String, a: JSONObject): Int? = when (tool) {
-        "linux_exec" -> when (Distro.of(a.optString("distro")) ?: Prefs.defaultDistro(ctx)) {
-            Distro.ALPINE -> R.drawable.ic_session_alpine
-            Distro.UBUNTU -> R.drawable.ic_session_ubuntu
-        }
+        "linux_exec" -> (Distro.of(a.optString("distro")) ?: Prefs.defaultDistro(ctx)).icon
         else -> null
     }
 
@@ -501,6 +498,9 @@ object Island {
             "key" -> "Press ${s("key")}"
             "screenshot" -> "Looking at the screen"
             "ui_tree" -> "Reading the screen"
+            "tap_element" -> "Tap \"${s("text", 30)}\""
+            "wait_for_element" -> if (a.optBoolean("gone")) "Waiting for \"${s("text", 30)}\" to go" else "Waiting for \"${s("text", 30)}\""
+            "scroll_to_element" -> "Scrolling to \"${s("text", 30)}\""
             "launch_app" -> "Open ${s("package")}"
             "open_url" -> "Open ${s("url")}"
             "list_apps" -> "Listing apps"
