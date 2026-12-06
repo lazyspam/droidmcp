@@ -223,4 +223,4 @@ class Mcp(private val ctx: Context, private val tools: Tools) {
     }
 }
 
-object BuildInfo { const val VERSION = "1.1.1" }
+object BuildInfo { const val VERSION = "1.2.0" }
