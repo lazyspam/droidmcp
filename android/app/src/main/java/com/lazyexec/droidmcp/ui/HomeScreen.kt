@@ -411,8 +411,18 @@ private fun SetupCard(ui: UiSnapshot) {
             it.startActivitySafely(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
         },
         Step("SMS", "Read and send text messages", ui.sms) { c ->
-            (c as? android.app.Activity)?.requestPermissions(
-                arrayOf(android.Manifest.permission.READ_SMS, android.Manifest.permission.SEND_SMS), 2)
+            val act = c as? android.app.Activity
+            val sp = c.getSharedPreferences("perm_asks", Context.MODE_PRIVATE)
+            // After two denials Android stops showing the dialog and requestPermissions silently does nothing:
+            // send the user to App info → Permissions instead of a button that appears broken.
+            val blocked = sp.getBoolean("sms", false) &&
+                act?.shouldShowRequestPermissionRationale(android.Manifest.permission.READ_SMS) == false
+            if (act == null || blocked) {
+                c.startActivitySafely(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${c.packageName}")))
+            } else {
+                sp.edit().putBoolean("sms", true).apply()
+                act.requestPermissions(arrayOf(android.Manifest.permission.READ_SMS, android.Manifest.permission.SEND_SMS), 2)
+            }
         },
         Step("Files", "Read and write your storage", ui.files) { c ->
             if (Build.VERSION.SDK_INT >= 30) c.startActivitySafely(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,

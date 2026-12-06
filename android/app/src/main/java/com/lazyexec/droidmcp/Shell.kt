@@ -1,5 +1,7 @@
 package com.lazyexec.droidmcp
 
+import android.os.SystemClock
+import android.util.Log
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
@@ -32,13 +34,27 @@ object Shell {
     /** The su command to use. */
     fun suArgv(): List<String> = if (mountMaster == false) listOf("su") else listOf("su", "--mount-master")
 
-    /** Last known root state: null = not checked yet. */
+    /**
+     * Last known root state: null = not checked yet. Only [hasRoot] can set it to true, and only after `su` actually
+     * ran `id -u` and printed 0. Any sign that root is gone (no `su`, denied) sets it to false right away.
+     */
     @Volatile var rootState: Boolean? = null
         private set(v) {
             val was = field
             field = v
+            if (v != was) Log.i(TAG, "root state: $was -> $v")
             if (v == true && was != true) onRootGranted?.invoke()
         }
+
+    /** When [rootState] was last confirmed (elapsedRealtime), so a stale answer gets checked again. */
+    @Volatile private var checkedAt = 0L
+    /** The last check got no answer in time (root manager still starting at boot, or a prompt left open). */
+    @Volatile private var lastCheckTimedOut = false
+    private val checkLock = Any()
+    private const val TAG = "DroidMCP"
+
+    /** How long a root answer is trusted before [isRooted] checks again. */
+    const val ROOT_TTL_MS = 60_000L
 
     /** Called (on the shell's thread) each time root becomes available. */
     @Volatile var onRootGranted: (() -> Unit)? = null
@@ -89,7 +105,7 @@ object Shell {
             ProcessBuilder(if (root) suArgv() else listOf("sh")).start()
         } catch (e: IOException) {
             if (root) {
-                rootState = false
+                markNoRoot()
                 throw RootUnavailable("Root is not available: `su` was not found. Install Magisk/KernelSU/APatch, or call shell with root=false.")
             }
             throw e
@@ -113,10 +129,11 @@ object Shell {
         val code = if (finished) proc.exitValue() else -1
         val stderr = err.toString(Charsets.UTF_8.name())
         if (root && looksDenied(code, stderr, out.size())) {
-            rootState = false
+            markNoRoot()
             throw RootUnavailable("Root access was denied. Open your root manager (Magisk/KernelSU/APatch) and grant superuser to DroidMCP.")
         }
-        if (root && code != -1) rootState = true
+        // Deliberately no `rootState = true` here: a leftover or stub `su` can exit with any code without giving
+        // root, which made the app report root after it was removed. Only hasRoot() decides that root works.
         return ShellResult(
             exitCode = code,
             stdout = out.toByteArray(),
@@ -127,11 +144,47 @@ object Shell {
         )
     }
 
-    fun hasRoot(): Boolean = try {
-        val r = run("id -u", root = true, timeoutSec = 20)
-        (r.exitCode == 0 && r.out.trim() == "0").also { rootState = it }
-    } catch (_: Exception) {
-        false
+    /**
+     * Checks root for real right now: `su` must run `id -u` and print 0. Updates [rootState].
+     * Concurrent callers share one check instead of each spawning `su`.
+     */
+    fun hasRoot(): Boolean {
+        val startedAt = SystemClock.elapsedRealtime()
+        synchronized(checkLock) {
+            // Another thread finished a check while we waited for the lock: use its answer.
+            if (checkedAt >= startedAt) return rootState == true
+            var timedOut = false
+            val ok = try {
+                val r = run("id -u", root = true, timeoutSec = 20)
+                timedOut = r.timedOut
+                r.exitCode == 0 && r.out.trim().lines().lastOrNull()?.trim() == "0"
+            } catch (_: Exception) {
+                false
+            }
+            lastCheckTimedOut = timedOut
+            checkedAt = SystemClock.elapsedRealtime()
+            rootState = ok
+            return ok
+        }
+    }
+
+    /**
+     * Root, from the cached answer when it is younger than [maxAgeMs], otherwise checked again. Use this instead of
+     * `rootState ?: hasRoot()`, which trusted the first answer for the whole life of the process.
+     */
+    fun isRooted(maxAgeMs: Long = ROOT_TTL_MS): Boolean {
+        val s = rootState
+        val ttl = if (lastCheckTimedOut) minOf(maxAgeMs, 10_000L) else maxAgeMs
+        if (s != null && SystemClock.elapsedRealtime() - checkedAt < ttl) return s
+        return hasRoot()
+    }
+
+    private fun markNoRoot() {
+        lastCheckTimedOut = false
+        checkedAt = SystemClock.elapsedRealtime()
+        rootState = false
+        // `--mount-master` support is re-detected if root comes back (possibly a different root manager).
+        mountMaster = null
     }
 
     /** Single-quote a string for sh. */

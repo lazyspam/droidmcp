@@ -76,9 +76,8 @@ object Updater {
 
     /**
      * From Settings. Shows the sheet for any newer version (even a skipped one) or a "latest" message.
-     * [preview] shows the latest release even when it is not newer (long-press: lets you test the sheet).
      */
-    fun manualCheck(c: Context, preview: Boolean = false) {
+    fun manualCheck(c: Context) {
         if (checking) return
         checking = true
         prefs(c).edit().putLong("last_check", System.currentTimeMillis()).apply()
@@ -86,7 +85,7 @@ object Updater {
         scope.launch {
             try {
                 val r = withContext(Dispatchers.IO) { fetch(app) }
-                if (preview || isNewer(r.version, BuildInfo.VERSION)) show(r)
+                if (isNewer(r.version, BuildInfo.VERSION)) show(r)
                 else message = "You're on the latest version (${BuildInfo.VERSION})"
             } catch (e: Exception) {
                 message = e.message ?: "Couldn't check for updates"
@@ -96,7 +95,11 @@ object Updater {
         }
     }
 
-    private fun show(r: Release) { phase = Phase.Idle; sheet = r }
+    /** Never offers the version that is already installed (or an older one). */
+    private fun show(r: Release) {
+        if (!isNewer(r.version, BuildInfo.VERSION)) { message = "You're on the latest version (${BuildInfo.VERSION})"; return }
+        phase = Phase.Idle; sheet = r
+    }
 
     fun later() { dismiss() }
 
@@ -122,7 +125,7 @@ object Updater {
                 phase = Phase.Downloading(0, r.apkSize)
                 val apk = withContext(Dispatchers.IO) { download(app, url, r) { d, t -> scope.launch { if (phase is Phase.Downloading) phase = Phase.Downloading(d, t) } } }
                 phase = Phase.Installing
-                val root = withContext(Dispatchers.IO) { Shell.rootState ?: Shell.hasRoot() }
+                val root = withContext(Dispatchers.IO) { Shell.hasRoot() }
                 prefs(app).edit().putString("pending", r.version).putBoolean("pending_root", root).apply()
                 if (root) {
                     // On success pm kills this process and the detached script starts us again; we only get here on failure.

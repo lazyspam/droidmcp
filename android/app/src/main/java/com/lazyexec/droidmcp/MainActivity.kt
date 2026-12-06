@@ -34,7 +34,10 @@ class MainActivity : ComponentActivity() {
                 com.lazyexec.droidmcp.ui.UpdateSheetHost()
             }
         }
-        if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 1)
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission("android.permission.POST_NOTIFICATIONS") != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 1)
+        }
         // Keep the screens in sync with the service, but only while the app is visible.
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -49,6 +52,12 @@ class MainActivity : ComponentActivity() {
         visible = true
         ActivityLog.listener = { runOnUiThread { if (!isDestroyed) state.refresh() } }
         state.refresh()
+        // Permissions and root can change while we were away (Settings, root manager, root removed): check again.
+        Permissions.heal(this)
+        lifecycleScope.launch {
+            withContext(Dispatchers.IO) { Shell.isRooted(maxAgeMs = 30_000) }
+            state.refresh()
+        }
         // One GitHub request per app open (skipped within 5 minutes of the last one); no timers.
         Updater.autoCheck(this)
     }
@@ -68,7 +77,7 @@ class MainActivity : ComponentActivity() {
         McpService.start(this)?.let { Toast.makeText(this, it, Toast.LENGTH_LONG).show() }
         // Root check off the main thread so the status is accurate right away; dropped if the screen goes away.
         lifecycleScope.launch {
-            withContext(Dispatchers.IO) { if (Shell.rootState == null) Shell.hasRoot() }
+            withContext(Dispatchers.IO) { Shell.hasRoot() }
             state.refresh()
         }
     }

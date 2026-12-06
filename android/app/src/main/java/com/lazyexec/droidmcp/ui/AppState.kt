@@ -91,7 +91,12 @@ class AppState(private val ctx: Context) {
             relay = Status.relay,
             local = Status.local,
             root = Shell.rootState == true,
-            rootText = if (Shell.rootState == true) "granted" else Status.root,
+            rootText = when (Shell.rootState) {
+                true -> "granted"
+                // The service may have recorded "granted" before root was removed.
+                false -> if (Status.root == "granted") "not available (lost since start)" else Status.root
+                null -> Status.root
+            },
             error = Status.error,
             publicUrl = publicUrl,
             localUrl = "http://${cachedIp ?: "PHONE_IP"}:${Prefs.localPort(ctx)}/mcp",

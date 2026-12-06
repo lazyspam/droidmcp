@@ -3,6 +3,7 @@ package com.lazyexec.droidmcp
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.NetworkCapabilities
 import android.util.Log
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
@@ -45,6 +46,8 @@ class RelayClient(
     /** Reset from OkHttp and network-callback threads, grown under the lock in [retry]. */
     @Volatile private var backoffSec = 1L
     private var pendingRetry: ScheduledFuture<*>? = null
+    /** The default network last seen validated (reaches the internet), from the network callback. */
+    @Volatile private var validatedNet: Network? = null
     private val netCallback = object : ConnectivityManager.NetworkCallback() {
         // The phone switched network (Wi-Fi ↔ mobile) or came back online: reconnect now, not after the backoff.
         override fun onAvailable(network: Network) {
@@ -52,6 +55,26 @@ class RelayClient(
                 backoffSec = 1
                 reconnectNow()
             }
+        }
+
+        // At boot the network shows up before it works (DNS/captive check pending), so the first attempts fail and
+        // the backoff grows. Retry as soon as Android says the network really reaches the internet.
+        // Fires often (signal changes), so act only on the step from not-validated to validated; reconnecting on every
+        // call would keep cancelling the attempt in flight.
+        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+            val ok = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            val becameUsable = ok && validatedNet != network
+            validatedNet = if (ok) network else null
+            if (becameUsable && !connected && !stopped) {
+                backoffSec = 1
+                reconnectNow()
+            }
+        }
+
+        // No default network any more: the socket is dead, drop it now instead of waiting for the ping to time out.
+        override fun onLost(network: Network) {
+            if (validatedNet == network) validatedNet = null
+            if (connected && !stopped) ws?.cancel()
         }
     }
 

@@ -12,6 +12,7 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 
 class McpService : Service() {
@@ -70,19 +71,34 @@ class McpService : Service() {
         // With root, exempt ourselves from Doze/battery optimisation so the tunnel stays up with the screen off.
         Thread {
             try {
-                Shell.run("dumpsys deviceidle whitelist +$packageName; " +
-                    "cmd appops set $packageName RUN_ANY_IN_BACKGROUND allow; " +
-                    "appops set $packageName SYSTEM_ALERT_WINDOW allow; " +
-                    "pm grant $packageName android.permission.POST_NOTIFICATIONS 2>/dev/null")
-                Status.root = "granted"
-                RootGrants.apply(this)
-                Island.attach(this)
+                var rooted = Shell.hasRoot()
+                // Right after boot Magisk/KernelSU may not answer yet: retry for up to ~2 minutes before going no-root.
+                var tries = 0
+                while (!rooted && Status.running && SystemClock.elapsedRealtime() < 5 * 60_000L && tries++ < 12) {
+                    Status.root = "waiting for root manager (just booted)…"
+                    ActivityLog.listener?.invoke()
+                    Thread.sleep(10_000)
+                    rooted = Shell.hasRoot()
+                }
+                if (rooted) {
+                    Shell.run("dumpsys deviceidle whitelist +$packageName; " +
+                        "cmd appops set $packageName RUN_ANY_IN_BACKGROUND allow; " +
+                        "appops set $packageName SYSTEM_ALERT_WINDOW allow; " +
+                        "pm grant $packageName android.permission.POST_NOTIFICATIONS 2>/dev/null")
+                    Status.root = "granted"
+                    RootGrants.apply(this)
+                } else {
+                    Status.root = "not available (running in no-root mode)"
+                    ActivityLog.add("no root: using accessibility and app permissions instead")
+                }
             } catch (e: RootUnavailable) {
                 Status.root = "NOT available: ${e.message}"
-                ActivityLog.add("✗ ${e.message} Most tools need root.")
+                ActivityLog.add("✗ ${e.message} Falling back to no-root mode.")
             } catch (e: Exception) {
                 Status.root = "check failed: ${e.message}"
             }
+            Permissions.heal(this)
+            Island.attach(this)
             ActivityLog.listener?.invoke()
         }.start()
 
@@ -210,7 +226,9 @@ class McpService : Service() {
 
 class BootReceiver : android.content.BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action == Intent.ACTION_BOOT_COMPLETED && Prefs.autostart(context)) {
+        val boot = intent.action == Intent.ACTION_BOOT_COMPLETED || intent.action == "android.intent.action.QUICKBOOT_POWERON" ||
+            intent.action == "com.htc.intent.action.QUICKBOOT_POWERON"
+        if (boot && Prefs.autostart(context) && !Status.running) {
             McpService.start(context)?.let { ActivityLog.add("✗ autostart: $it") }
         }
     }

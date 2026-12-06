@@ -22,6 +22,8 @@ object RootGrants {
     /** Runs in the background; a second call while one is running is skipped. */
     fun apply(ctx: Context) {
         val c = ctx.applicationContext
+        // Only with root confirmed by a real check: otherwise every attempt fails and floods the log with errors.
+        if (Shell.rootState != true) return
         if (!busy.compareAndSet(false, true)) return
         Thread {
             try {

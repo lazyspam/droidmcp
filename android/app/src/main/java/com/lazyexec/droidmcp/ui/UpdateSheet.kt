@@ -4,7 +4,7 @@ import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
 import androidx.compose.foundation.background
-import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -200,7 +200,7 @@ fun UpdateCheckRow() {
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(Radius.small))
-            .combinedClickable(enabled = !Updater.checking, onLongClick = { Updater.manualCheck(ctx, preview = true) }) { Updater.manualCheck(ctx) }
+            .clickable(enabled = !Updater.checking) { Updater.manualCheck(ctx) }
             .padding(vertical = 10.dp),
     ) {
         Column(Modifier.weight(1f)) {
